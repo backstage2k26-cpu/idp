@@ -39,8 +39,9 @@ import { RequirePermission } from '@backstage/plugin-permission-react';
 import { catalogEntityCreatePermission } from '@backstage/plugin-catalog-common/alpha';
 import { NotificationsPage } from '@backstage/plugin-notifications';
 //import { SignalsDisplay } from '@backstage/plugin-signals';
-import { LdapAuthFrontendPage } from '@immobiliarelabs/backstage-plugin-ldap-auth';
+// import { LdapAuthFrontendPage } from '@immobiliarelabs/backstage-plugin-ldap-auth';
 import { githubAuthApiRef } from '@backstage/core-plugin-api';
+import { LdapSignInPage } from './components/auth/LdapSignInPage';
 import { TechRadarPage } from '@backstage-community/plugin-tech-radar';
 import { HomepageCompositionRoot } from '@backstage/plugin-home';
 import { HomePage } from './components/home/HomePage';
@@ -51,7 +52,6 @@ import { UnifiedThemeProvider } from '@backstage/theme';
 import { platformDarkTheme, platformLightTheme } from './theme/platformTheme';
 import { GspannGlobalStyles } from './theme/GspannGlobalStyles';
 import { DevlakeDoraPage } from '@internal/backstage-plugin-devlake-dora';
-// import { LdapSignInPage } from './components/auth/LdapSignInPage';
 
 const app = createApp({
   apis,
@@ -96,10 +96,9 @@ const app = createApp({
     bind(orgPlugin.externalRoutes, {
       catalogIndex: catalogPlugin.routes.catalogIndex,
     });
-  },
+},
   components: {
-    SignInPage: props => <LdapAuthFrontendPage {...props} provider="ldap" />,
-    // SignInPage: props => <LdapSignInPage {...props} />,
+    SignInPage: props => <LdapSignInPage {...props} provider="ldap" />,
   },
 });
 const AppRoutes = () => <FlatRoutes>// ... // ...</FlatRoutes>;

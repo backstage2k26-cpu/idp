@@ -4,39 +4,239 @@ import {
   Box,
   Button,
   IconButton,
-  Paper,
   TextField,
   Typography,
 } from '@material-ui/core';
 import { useApi, discoveryApiRef } from '@backstage/core-plugin-api';
-import type { LdapSignInPageProps } from '@immobiliarelabs/backstage-plugin-ldap-auth';
+import type {
+  IdentityApi,
+  SignInPageProps,
+} from '@backstage/core-plugin-api';
+import {
+  ResponseError,
+} from '@backstage/errors';
 import {
   Visibility,
   VisibilityOff,
   PersonOutline,
   LockOutlined,
+  Explore,
+  Code,
+  FlightTakeoff,
 } from '@material-ui/icons';
 
-class LdapSessionIdentity {
-  constructor(
-    private readonly options: {
-      provider: string;
-      discoveryApi: any;
-    },
-  ) {}
+type LdapSignInPageProps = SignInPageProps & {
+  provider: string;
+  onSignInError?: (error: Error) => void;
+};
 
-  private session: any | null = null;
+// ── Session schema mirroring the original plugin ─────────────
+interface LdapSession {
+  profile: {
+    email?: string;
+    displayName?: string;
+    picture?: string;
+  };
+  backstageIdentity: {
+    token: string;
+    identity: {
+      type: 'user';
+      userEntityRef: string;
+      ownershipEntityRefs: string[];
+    };
+  };
+}
 
-  async login(auth: { username: string; password: string }) {
+const DEFAULTS = {
+  // The amount of time between token refreshes, if we fail to get an actual
+  // value out of the exp claim
+  defaultTokenExpiryMillis: 5 * 60 * 1e3,
+  // The amount of time before the actual expiry of the Backstage token, that we
+  // shall start trying to get a new one
+  tokenExpiryMarginMillis: 5 * 60 * 1e3,
+};
+
+function tokenToExpiry(jwtToken: string | undefined): Date {
+  const fallback = new Date(Date.now() + DEFAULTS.defaultTokenExpiryMillis);
+  if (!jwtToken) {
+    return fallback;
+  }
+  const [_header, rawPayload, _signature] = jwtToken.split('.');
+  const payload = JSON.parse(atob(rawPayload));
+  if (typeof payload.exp !== 'number') {
+    return fallback;
+  }
+  return new Date(payload.exp * 1e3 - DEFAULTS.tokenExpiryMarginMillis);
+}
+
+/**
+ * Complete IdentityApi implementation mirroring the original plugin's
+ * LdapSignInIdentity, so the user profile and all identity-dependent
+ * features behave exactly as before.
+ */
+class LdapSessionIdentity implements IdentityApi {
+  private readonly options: {
+    provider: string;
+    discoveryApi: any;
+  };
+  private readonly abortController: AbortController;
+  private state:
+    | { type: 'empty' }
+    | { type: 'active'; session: LdapSession; expiresAt: Date }
+    | { type: 'failed'; error: Error }
+    | {
+        type: 'fetching';
+        promise: Promise<LdapSession>;
+        previous?: LdapSession;
+      } = { type: 'empty' };
+
+  constructor(options: { provider: string; discoveryApi: any }) {
+    this.options = options;
+    this.abortController = new AbortController();
+  }
+
+  // ── IdentityApi ─────────────────────────────────────────
+  getUserId(): string {
+    const { backstageIdentity } = this.getSessionSync();
+    const ref = backstageIdentity.identity.userEntityRef;
+    const match = /^([^:/]+:)?([^:/]+\/)?([^:/]+)$/.exec(ref);
+    if (!match) {
+      throw new TypeError(`Invalid user entity reference "${ref}"`);
+    }
+    return match[3];
+  }
+
+  async getIdToken(): Promise<string | undefined> {
+    const session = await this.getSessionAsync();
+    return session.backstageIdentity.token;
+  }
+
+  getProfile(): { email?: string; displayName?: string; picture?: string } {
+    const session = this.getSessionSync();
+    return session.profile;
+  }
+
+  async getProfileInfo(): Promise<{
+    email?: string;
+    displayName?: string;
+    picture?: string;
+  }> {
+    const session = await this.getSessionAsync();
+    return session.profile;
+  }
+
+  async getBackstageIdentity(): Promise<{
+    type: 'user';
+    userEntityRef: string;
+    ownershipEntityRefs: string[];
+  }> {
+    const session = await this.getSessionAsync();
+    return session.backstageIdentity.identity;
+  }
+
+  async getCredentials(): Promise<{ token?: string }> {
+    const session = await this.getSessionAsync();
+    return {
+      token: session.backstageIdentity.token,
+    };
+  }
+
+  async signOut(): Promise<void> {
+    this.abortController.abort();
+    const token = await this.getIdToken();
+    const baseUrl = await this.options.discoveryApi.getBaseUrl('auth');
+    await fetch(`${baseUrl}/${this.options.provider}/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+// ── Public login entry point ────────────────────────────
+  login(auth: { username: string; password: string }): Promise<LdapSession> {
+    return this.loginAsync(auth);
+  }
+
+  // ── Internal session state ──────────────────────────────
+  private getSessionSync(): LdapSession {
+    if (this.state.type === 'active') {
+      return this.state.session;
+    } else if (this.state.type === 'fetching' && this.state.previous) {
+      return this.state.previous;
+    }
+    throw new Error('No session available. Try reloading your browser page.');
+  }
+
+  private async getSessionAsync(forceRefresh?: boolean): Promise<LdapSession> {
+    if (this.state.type === 'fetching') {
+      return this.state.promise;
+    } else if (
+      this.state.type === 'active' &&
+      new Date() < this.state.expiresAt &&
+      !forceRefresh
+    ) {
+      return this.state.session;
+    }
+    return this.loginAsync();
+  }
+
+  private async loginAsync(auth?: {
+    username: string;
+    password: string;
+  }): Promise<LdapSession> {
+    if (this.state.type === 'fetching') {
+      return this.state.promise;
+    } else if (
+      this.state.type === 'active' &&
+      new Date() < this.state.expiresAt
+    ) {
+      return this.state.session;
+    }
+
+    const previous =
+      this.state.type === 'active' ? this.state.session : undefined;
+    const promise = (auth ? this.fetchSessionWithAuth(auth) : this.fetchSession())
+      .then(
+        (session): LdapSession => {
+          this.state = {
+            type: 'active',
+            session,
+            expiresAt: tokenToExpiry(session.backstageIdentity.token),
+          };
+          return session;
+        },
+        (error: Error) => {
+          this.state = {
+            type: 'failed',
+            error,
+          };
+          throw error;
+        },
+      );
+
+    this.state = {
+      type: 'fetching',
+      promise,
+      previous,
+    };
+    return promise;
+  }
+
+  private async fetchSessionWithAuth(auth: {
+    username: string;
+    password: string;
+  }): Promise<LdapSession> {
     const baseUrl = await this.options.discoveryApi.getBaseUrl('auth');
 
     const response = await fetch(
       `${baseUrl}/${this.options.provider}/refresh`,
       {
         method: 'POST',
+        signal: this.abortController.signal,
         headers: {
-          'Content-Type': 'application/json',
           'x-requested-with': 'XMLHttpRequest',
+          'Content-Type': 'application/json',
         },
         credentials: 'include',
         body: JSON.stringify(auth),
@@ -44,39 +244,30 @@ class LdapSessionIdentity {
     );
 
     if (!response.ok) {
-      throw new Error(await response.text());
+      throw await ResponseError.fromResponse(response);
     }
 
-    this.session = await response.json();
-
-    console.log(this.session);
-
-    return this.session;
+    return (await response.json()) as LdapSession;
   }
 
-  async getBackstageIdentity() {
-    return this.session.backstageIdentity;
-  }
-
-  async getProfileInfo() {
-    return this.session.profile ?? {};
-  }
-
-  async getCredentials() {
-    return {
-      token: this.session.backstageIdentity?.token,
-    };
-  }
-
-  async signOut() {
+  private async fetchSession(): Promise<LdapSession> {
     const baseUrl = await this.options.discoveryApi.getBaseUrl('auth');
 
-    await fetch(`${baseUrl}/${this.options.provider}/logout`, {
-      method: 'POST',
-      credentials: 'include',
-    });
+    const response = await fetch(
+      `${baseUrl}/${this.options.provider}/refresh`,
+      {
+        method: 'POST',
+        signal: this.abortController.signal,
+        headers: { 'x-requested-with': 'XMLHttpRequest' },
+        credentials: 'include',
+      },
+    );
 
-    this.session = null;
+    if (!response.ok) {
+      throw await ResponseError.fromResponse(response);
+    }
+
+    return (await response.json()) as LdapSession;
   }
 }
 
@@ -84,174 +275,340 @@ const useStyles = makeStyles({
   root: {
     position: 'fixed',
     inset: 0,
+    display: 'flex',
+    alignItems: 'stretch',
+    color: '#FFFFFF',
+    fontFamily:
+      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+  },
+  // ── Left branding panel ───────────────────────────────
+  brand: {
+    flex: '1 1 52%',
+    position: 'relative',
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'center',
+    padding: '56px 64px',
     overflow: 'hidden',
     background:
-      'linear-gradient(180deg, #0E1633 0%, #121B3F 48%, #1A224B 100%)',
-    color: '#FFFFFF',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
+      'linear-gradient(135deg, #0E1633 0%, #121B3F 55%, #1A224B 100%)',
     '&::before': {
       content: '""',
       position: 'absolute',
       inset: 0,
       backgroundImage:
-        'linear-gradient(rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px)',
-      backgroundSize: '85px 85px',
-      opacity: 0.16,
+        'linear-gradient(rgba(255,255,255,0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.05) 1px, transparent 1px)',
+      backgroundSize: '72px 72px',
+      opacity: 0.5,
       pointerEvents: 'none',
     },
     '&::after': {
       content: '""',
       position: 'absolute',
-      inset: 0,
+      top: '-20%',
+      right: '-10%',
+      width: '70%',
+      height: '70%',
       background:
-        'radial-gradient(circle at center, rgba(68, 132, 255, 0.18) 0%, rgba(68, 132, 255, 0.10) 22%, rgba(14, 22, 51, 0) 60%)',
+        'radial-gradient(circle, rgba(74, 105, 189, 0.35) 0%, rgba(74, 105, 189, 0) 70%)',
       pointerEvents: 'none',
     },
   },
-  shell: {
+  brandInner: {
     position: 'relative',
     zIndex: 1,
-    width: 'min(100%, 760px)',
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    textAlign: 'center',
-    transform: 'translateY(35px)',
+    maxWidth: 520,
   },
-  markerRow: {
+  logoRow: {
     display: 'flex',
     alignItems: 'center',
     gap: 14,
-    marginBottom: 14,
+    marginBottom: 40,
   },
-  markerLine: {
-    width: 76,
-    height: 2,
-    background: 'linear-gradient(90deg, transparent, rgba(64, 142, 255, 0.9))',
-    borderRadius: 999,
-  },
-  markerLineRight: {
-    background: 'linear-gradient(90deg, rgba(64, 142, 255, 0.9), transparent)',
-  },
-  markerDot: {
-    width: 14,
-    height: 14,
-    borderRadius: '50%',
-    background: '#3A8BFF',
-    boxShadow: '0 0 18px rgba(58, 139, 255, 0.95)',
-  },
-  title: {
-    fontSize: 42,
-    lineHeight: 1.1,
-    fontWeight: 700,
-    letterSpacing: '0.16em',
-    textIndent: '0.16em',
-    marginBottom: 14,
-  },
-  subtitle: {
-    color: 'rgba(255,255,255,0.45)',
+  logoMark: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    background: 'linear-gradient(135deg, #9C182F 0%, #B82038 100%)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
     fontSize: 18,
-    lineHeight: 1.4,
-    marginBottom: 34,
-    fontWeight: 500,
+    fontWeight: 800,
+    color: '#FFFFFF',
+    boxShadow: '0 8px 20px rgba(156, 24, 47, 0.4)',
   },
-  card: {
-    width: 'min(100%, 560px)',
-    borderRadius: 20,
-    background: 'linear-gradient(180deg, rgba(66, 82, 168, 0.62) 0%, rgba(36, 49, 124, 0.74) 100%)',
-    boxShadow:
-      '0 18px 42px rgba(2, 8, 32, 0.38), inset 0 1px 0 rgba(255,255,255,0.08)',
-    border: '1px solid rgba(146, 174, 255, 0.26)',
-    backdropFilter: 'blur(20px)',
-    WebkitBackdropFilter: 'blur(20px)',
-    padding: '28px 26px 28px',
-    textAlign: 'left',
+  logoText: {
+    fontSize: 20,
+    fontWeight: 700,
+    letterSpacing: '0.02em',
+    color: '#FFFFFF',
+  },
+  brandEyebrow: {
+    textTransform: 'uppercase',
+    letterSpacing: '0.28em',
+    fontSize: 13,
+    fontWeight: 800,
+    color: 'rgba(255,255,255,0.55)',
+    marginBottom: 18,
+  },
+  brandTitle: {
+    fontSize: 52,
+    lineHeight: 1.05,
+    fontWeight: 800,
+    letterSpacing: '-0.02em',
+    marginBottom: 20,
+  },
+  brandTitleAccent: {
+    background:
+      'linear-gradient(90deg, #A5B8FF 0%, #7E9BFF 50%, #B82038 130%)',
+    WebkitBackgroundClip: 'text',
+    WebkitTextFillColor: 'transparent',
+  },
+  brandSubtitle: {
+    fontSize: 20,
+    lineHeight: 1.5,
+    color: 'rgba(255,255,255,0.72)',
+    fontWeight: 400,
+    marginBottom: 40,
+    maxWidth: 460,
+  },
+featureRow: {
+    display: 'flex',
+    gap: 16,
+    flexWrap: 'wrap',
+  },
+  featureChip: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 2,
+    padding: '18px 20px',
+    borderRadius: 16,
+    background: 'rgba(255,255,255,0.08)',
+    border: '1px solid rgba(255,255,255,0.16)',
+    backdropFilter: 'blur(8px)',
+    WebkitBackdropFilter: 'blur(8px)',
+    color: '#E8EEFF',
+    letterSpacing: '0.02em',
+    minWidth: 150,
+    flex: '1 1 150px',
+    transition:
+      'background 220ms ease, border-color 220ms ease, transform 220ms ease',
+    '&:hover': {
+      background: 'rgba(255,255,255,0.12)',
+      borderColor: 'rgba(165,184,255,0.4)',
+      transform: 'translateY(-2px)',
+    },
+  },
+  featureChipHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 8,
+  },
+  featureChipTitle: {
+    fontSize: 16,
+    fontWeight: 700,
+    color: '#FFFFFF',
+  },
+  featureIcon: {
+    fontSize: 20,
+    color: '#A5B8FF',
+  },
+  featureChipDesc: {
+    fontSize: 13,
+    lineHeight: 1.45,
+    color: 'rgba(255,255,255,0.62)',
+    fontWeight: 400,
+  },
+  // ── Right form panel ──────────────────────────────────
+  formPanel: {
+    flex: '1 1 48%',
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: '48px 40px',
+    background: '#F8F9FB',
+    color: '#1C355E',
+    position: 'relative',
+    overflow: 'auto',
+  },
+  formInner: {
+    width: 'min(100%, 420px)',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  mobileBrand: {
+    display: 'none',
+    textAlign: 'center',
+    marginBottom: 32,
+  },
+  mobileLogoMark: {
+    width: 52,
+    height: 52,
+    borderRadius: 14,
+    margin: '0 auto 14px',
+    background: 'linear-gradient(135deg, #9C182F 0%, #B82038 100%)',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 20,
+    fontWeight: 800,
+    color: '#FFFFFF',
+  },
+  mobileLogoTxt: {
+    fontSize: 22,
+    fontWeight: 800,
+    color: '#1C355E',
+  },
+  welcomeTitle: {
+    fontSize: 34,
+    fontWeight: 800,
+    letterSpacing: '-0.02em',
+    color: '#1C355E',
+    marginBottom: 8,
+  },
+  welcomeSubtitle: {
+    fontSize: 16,
+    color: '#5A6B7D',
+    marginBottom: 36,
   },
   label: {
-    color: '#EAF0FF',
+    color: '#1C355E',
     textTransform: 'uppercase',
-    fontWeight: 800,
+    fontWeight: 700,
     letterSpacing: '0.06em',
-    fontSize: 13,
-    marginBottom: 10,
+    fontSize: 12,
+    marginBottom: 8,
     display: 'block',
   },
   asterisk: {
-    color: '#FF5E6D',
+    color: '#9C182F',
     marginLeft: 4,
   },
   input: {
     marginBottom: 22,
     '& .MuiInputBase-root': {
-      minHeight: 64,
+      minHeight: 56,
       borderRadius: 12,
-      backgroundColor: 'rgba(226, 236, 255, 0.84)',
-      color: '#121A3A',
-      border: '1px solid rgba(173, 198, 255, 0.42)',
+      backgroundColor: '#FFFFFF',
+      color: '#1C355E',
+      border: '1px solid #E2E8F0',
       transition:
-        'border-color 220ms ease, box-shadow 220ms ease, transform 220ms ease, background-color 220ms ease',
-      boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.72)',
+        'border-color 220ms ease, box-shadow 220ms ease, background-color 220ms ease',
+      boxShadow: '0 1px 2px rgba(28, 53, 94, 0.04)',
     },
     '& .MuiInputBase-root:hover': {
-      borderColor: 'rgba(132, 164, 255, 0.72)',
-      backgroundColor: 'rgba(232, 240, 255, 0.92)',
+      borderColor: '#4A69BD',
+      backgroundColor: '#FFFFFF',
     },
     '& .Mui-focused.MuiInputBase-root': {
-      borderColor: '#3A8BFF',
-      boxShadow: '0 0 0 3px rgba(58, 139, 255, 0.18), inset 0 1px 0 rgba(255,255,255,0.82)',
-      backgroundColor: 'rgba(236, 243, 255, 0.98)',
+      borderColor: '#4A69BD',
+      boxShadow: '0 0 0 3px rgba(74, 105, 189, 0.16)',
+      backgroundColor: '#FFFFFF',
     },
     '& .MuiOutlinedInput-notchedOutline': {
       border: 'none',
     },
     '& .MuiInputBase-input': {
-      padding: '18px 18px',
-      fontSize: 17,
+      padding: '15px 16px',
+      fontSize: 16,
       lineHeight: 1.2,
     },
     '& .MuiInputBase-input::placeholder': {
-      color: 'rgba(18, 26, 58, 0.42)',
+      color: '#A0AEC0',
       opacity: 1,
     },
   },
   adornment: {
-    color: 'rgba(18, 26, 58, 0.52)',
+    color: '#8FA3BC',
     marginRight: 8,
     display: 'flex',
     alignItems: 'center',
   },
   iconButton: {
-    color: 'rgba(18, 26, 58, 0.52)',
+    color: '#8FA3BC',
   },
   button: {
     width: '100%',
-    height: 62,
-    marginTop: 10,
+    height: 56,
+    marginTop: 8,
     borderRadius: 12,
-    background: 'linear-gradient(180deg, #2E78FF 0%, #0B57FF 100%)',
+    background: 'linear-gradient(90deg, #1C355E 0%, #2A4A73 100%)',
     color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: 800,
-    letterSpacing: '0.12em',
-    boxShadow: '0 16px 28px rgba(10, 87, 255, 0.36), inset 0 1px 0 rgba(255,255,255,0.18)',
+    fontSize: 16,
+    fontWeight: 700,
+    letterSpacing: '0.04em',
+    textTransform: 'none',
+    boxShadow: '0 10px 20px rgba(28, 53, 94, 0.28)',
     transition:
-      'transform 220ms ease, box-shadow 220ms ease, filter 220ms ease',
+      'transform 200ms ease, box-shadow 200ms ease, filter 200ms ease',
     '&:hover': {
-      background: 'linear-gradient(180deg, #3F86FF 0%, #165EFF 100%)',
-      boxShadow: '0 18px 30px rgba(10, 87, 255, 0.44)',
+      background: 'linear-gradient(90deg, #2A4A73 0%, #3D5F8A 100%)',
+      boxShadow: '0 12px 24px rgba(28, 53, 94, 0.34)',
       transform: 'translateY(-1px)',
     },
     '&:active': {
-      transform: 'translateY(1px)',
+      transform: 'translateY(0)',
+    },
+    '&:disabled': {
+      background: 'linear-gradient(90deg, #2A4A73 0%, #3D5F8A 100%)',
+      color: 'rgba(255,255,255,0.7)',
     },
   },
-  footer: {
+  helpRow: {
     marginTop: 28,
-    color: 'rgba(255,255,255,0.30)',
-    fontSize: 16,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    fontSize: 14,
+    color: '#5A6B7D',
+  },
+  helpLink: {
+    color: '#4A69BD',
+    fontWeight: 600,
+    textDecoration: 'none',
+    cursor: 'pointer',
+    '&:hover': {
+      textDecoration: 'underline',
+    },
+  },
+footer: {
+    position: 'absolute',
+    bottom: 24,
+    left: 0,
+    right: 0,
+    textAlign: 'center',
+    fontSize: 13,
+    color: '#A0AEC0',
+  },
+  errorBox: {
+    marginBottom: 16,
+    padding: '12px 14px',
+    borderRadius: 10,
+    background: '#FDECEC',
+    border: '1px solid #F5C2C2',
+    color: '#9C182F',
+    fontSize: 14,
+  },
+  '@media (max-width: 860px)': {
+    root: {
+      flexDirection: 'column',
+    },
+    brand: {
+      display: 'none',
+    },
+    formPanel: {
+      flex: '1 1 auto',
+      justifyContent: 'center',
+      padding: '32px 24px',
+    },
+    mobileBrand: {
+      display: 'block',
+    },
   },
 });
 
@@ -267,15 +624,18 @@ export const LdapSignInPage = (props: LdapSignInPageProps) => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const onSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setSubmitting(true);
+    setError(null);
     try {
       await identity.login({ username, password });
-      props.onSignInSuccess(identity as any);
-    } catch (error) {
-      props.onSignInError?.(error as Error);
+      props.onSignInSuccess(identity);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign in failed');
+      props.onSignInError?.(err as Error);
     } finally {
       setSubmitting(false);
     }
@@ -283,18 +643,97 @@ export const LdapSignInPage = (props: LdapSignInPageProps) => {
 
   return (
     <Box className={classes.root}>
-      <Box className={classes.shell}>
+      {/* ── Left branding panel ── */}
+      <Box className={classes.brand}>
+        <Box className={classes.brandInner}>
+          <Box className={classes.logoRow}>
+            <Box className={classes.logoMark}>G</Box>
+            <Typography component="span" className={classes.logoText}>
+              Platform Portal
+            </Typography>
+          </Box>
 
-        <Typography component="h1" className={classes.title}>
-          PLATFORM PORTAL
-        </Typography>
-        <Typography component="p" className={classes.subtitle}>
-          
-        </Typography>
-        <Paper className={classes.card} elevation={0}>
+          <Typography component="p" className={classes.brandEyebrow}>
+            Platform / Backstage
+          </Typography>
+          <Typography component="h1" className={classes.brandTitle}>
+            Build better.
+            <br />
+            <span className={classes.brandTitleAccent}>Ship faster.</span>
+          </Typography>
+          <Typography component="p" className={classes.brandSubtitle}>
+            Your engineering platform for services and documentation.
+          </Typography>
+
+<Box className={classes.featureRow}>
+            <Box className={classes.featureChip}>
+              <Box className={classes.featureChipHeader}>
+                <Explore className={classes.featureIcon} />
+                <Typography component="span" className={classes.featureChipTitle}>
+                  Discover
+                </Typography>
+              </Box>
+              <Typography
+                component="span"
+                className={classes.featureChipDesc}
+              >
+                Find services &amp; APIs
+              </Typography>
+            </Box>
+            <Box className={classes.featureChip}>
+              <Box className={classes.featureChipHeader}>
+                <Code className={classes.featureIcon} />
+                <Typography component="span" className={classes.featureChipTitle}>
+                  Develop
+                </Typography>
+              </Box>
+              <Typography
+                component="span"
+                className={classes.featureChipDesc}
+              >
+                Build and test with ease
+              </Typography>
+            </Box>
+            <Box className={classes.featureChip}>
+              <Box className={classes.featureChipHeader}>
+                <FlightTakeoff className={classes.featureIcon} />
+                <Typography component="span" className={classes.featureChipTitle}>
+                  Deliver
+                </Typography>
+              </Box>
+              <Typography
+                component="span"
+                className={classes.featureChipDesc}
+              >
+                Ship reliably &amp; monitor
+              </Typography>
+            </Box>
+          </Box>
+        </Box>
+      </Box>
+
+      {/* ── Right form panel ── */}
+      <Box className={classes.formPanel}>
+        <Box className={classes.formInner}>
+          <Box className={classes.mobileBrand}>
+            <Box className={classes.mobileLogoMark}>G</Box>
+            <Typography component="div" className={classes.mobileLogoTxt}>
+              Platform Portal
+            </Typography>
+          </Box>
+
+          <Typography component="h2" className={classes.welcomeTitle}>
+            Welcome back!
+          </Typography>
+          <Typography component="p" className={classes.welcomeSubtitle}>
+            Sign in to continue
+          </Typography>
+
+          {error && <Box className={classes.errorBox}>{error}</Box>}
+
           <form onSubmit={onSubmit} noValidate>
             <label className={classes.label} htmlFor="ldap-username">
-              USER NAME<span className={classes.asterisk}>*</span>
+              Username<span className={classes.asterisk}>*</span>
             </label>
             <TextField
               id="ldap-username"
@@ -315,7 +754,7 @@ export const LdapSignInPage = (props: LdapSignInPageProps) => {
             />
 
             <label className={classes.label} htmlFor="ldap-password">
-              PASSWORD<span className={classes.asterisk}>*</span>
+              Password<span className={classes.asterisk}>*</span>
             </label>
             <TextField
               id="ldap-password"
@@ -359,11 +798,22 @@ export const LdapSignInPage = (props: LdapSignInPageProps) => {
               variant="contained"
               color="primary"
               disabled={submitting}
+              fullWidth
             >
-              LOGIN
+              {submitting ? 'Signing in…' : 'Login'}
             </Button>
           </form>
-        </Paper>
+
+          <Box className={classes.helpRow}>
+            Need help?
+            <a
+              className={classes.helpLink}
+              href="mailto:platform-support@gspann.com"
+            >
+              Contact Platform Support
+            </a>
+          </Box>
+        </Box>
 
         <Typography component="p" className={classes.footer}>
           © 2026 All rights reserved.
