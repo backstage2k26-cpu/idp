@@ -35,6 +35,20 @@ backend:
       password: backstage
       database: backstage
 
+# ============================================================
+# DORA Metrics Database
+# ============================================================
+dora:
+  database:
+    client: mysql
+    connection:
+      host: 127.0.0.1
+      port: 3306
+      user: merico
+      password: merico
+      database: lake
+      connectionLimit: 10
+
 sonarqube:
   baseUrl: https://sonarcloud.io
   apiKey: ${GIT_SONAR_TOKEN}
@@ -46,7 +60,7 @@ proxy:
       headers:
         Authorization: Bearer ${GIT_SONAR_TOKEN}
     '/argocd/api':
-      target: http://34.180.8.42/api/v1/
+      target: http://35.244.9.184/api/v1/
       changeOrigin: true
       secure: false
       headers:

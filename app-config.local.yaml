@@ -26,9 +26,8 @@ argocd:
     - type: config
       instances:
         - name: local
-          url: http://34.180.8.42/
+          url: http://35.244.9.184/
           token: ${ARGOCD_TOKEN}
-          insecure: true
 integrations:
   github:
     - host: github.com

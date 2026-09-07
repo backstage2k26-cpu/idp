@@ -56,9 +56,8 @@ argocd:
     - type: config
       instances:
         - name: local
-          url: http://34.180.8.42/
-          token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhcmdvY2QiLCJzdWIiOiJhZG1pbjphcGlLZXkiLCJuYmYiOjE3ODI5MDkwNDMsImlhdCI6MTc4MjkwOTA0MywianRpIjoiMzM0NzEwY2MtZjEyMC00YjE4LWFmNGItNGYzZWQ4ZGU3ZjAyIn0.PSvdAY6-67QF3gYYRgZnyzM12symkudasWcEeXjFUtU
-          insecure: true
+          url: http://35.244.9.184/
+          token: ${ARGOCD_TOKEN}
 
 jenkins:
   instances:

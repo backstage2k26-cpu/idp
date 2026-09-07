@@ -1,12 +1,16 @@
-import mysql from 'mysql2/promise';
+import mysql, { Pool } from 'mysql2/promise';
+import { Config } from '@backstage/config';
 
-export const db = mysql.createPool({
-  host: '127.0.0.1', // change if needed
-  port: 3306,
-  user: 'root',
-  password: 'admin',
-  database: 'lake',
+export function createDoraDb(config: Config): Pool {
+  const db = config.getConfig('dora.database.connection');
 
-  waitForConnections: true,
-  connectionLimit: 10,
-});
+  return mysql.createPool({
+    host: db.getString('host'),
+    port: db.getNumber('port'),
+    user: db.getString('user'),
+    password: db.getString('password'),
+    database: db.getString('database'),
+    waitForConnections: true,
+    connectionLimit: db.getOptionalNumber('connectionLimit') ?? 10,
+  });
+}

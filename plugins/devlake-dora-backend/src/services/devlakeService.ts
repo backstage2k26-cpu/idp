@@ -1,7 +1,8 @@
-import { db } from '../db';
+import { Pool } from 'mysql2/promise';
 import { DoraMetrics } from '../types';
 
 export class DevLakeService {
+  constructor(private readonly db: Pool) {}
   async getMetrics(repo: string, application?: string): Promise<DoraMetrics> {
     console.log('application parameter =', application);
     console.log('================================');
@@ -11,7 +12,7 @@ export class DevLakeService {
     /**
      * Resolve DevLake project
      */
-    const [projectRows] = await db.query(
+    const [projectRows] = await this.db.query(
       `
       SELECT pm.project_name
       FROM _tool_github_repos gr
@@ -66,7 +67,7 @@ export class DevLakeService {
     /**
      * Resolve GitHub ID
      */
-    const [githubRows] = await db.query(
+    const [githubRows] = await this.db.query(
       `
       SELECT github_id
       FROM _tool_github_repos
@@ -81,7 +82,7 @@ export class DevLakeService {
     /**
      * Resolve ArgoCD application
      */
-    const [argoRows] = await db.query(
+    const [argoRows] = await this.db.query(
       `
       SELECT row_id
       FROM project_mapping
@@ -105,7 +106,7 @@ export class DevLakeService {
      * -----------------------------
      */
 
-    const [openPrRows] = await db.query(
+    const [openPrRows] = await this.db.query(
       `
       SELECT COUNT(*) AS openPullRequests
       FROM _tool_github_pull_requests
@@ -117,7 +118,7 @@ export class DevLakeService {
 
     const openPullRequests = (openPrRows as any[])[0]?.openPullRequests ?? 0;
 
-    const [mergedPrRows] = await db.query(
+    const [mergedPrRows] = await this.db.query(
       `
       SELECT COUNT(*) AS mergedPullRequests
       FROM _tool_github_pull_requests
@@ -130,7 +131,7 @@ export class DevLakeService {
     const mergedPullRequests =
       (mergedPrRows as any[])[0]?.mergedPullRequests ?? 0;
 
-    const [lastPullRequestRows] = await db.query(
+    const [lastPullRequestRows] = await this.db.query(
       `
       SELECT github_created_at
       FROM _tool_github_pull_requests
@@ -144,7 +145,7 @@ export class DevLakeService {
     const lastPullRequest =
       (lastPullRequestRows as any[])[0]?.github_created_at ?? null;
 
-    const [commitRows] = await db.query(
+    const [commitRows] = await this.db.query(
       `
       SELECT COUNT(*) AS commitsLast30Days
       FROM _tool_github_commits
@@ -155,7 +156,7 @@ export class DevLakeService {
 
     const commitsLast30Days = (commitRows as any[])[0]?.commitsLast30Days ?? 0;
 
-    const [contributorRows] = await db.query(
+    const [contributorRows] = await this.db.query(
       `
       SELECT COUNT(DISTINCT author_name)
       AS activeContributors
@@ -191,7 +192,7 @@ export class DevLakeService {
      * Lead Time
      * -----------------------------
      */
-    const [leadTimeRows] = await db.query(
+    const [leadTimeRows] = await this.db.query(
       `
       SELECT AVG(pr_cycle_time) / 3600 AS leadTimeHours
       FROM project_pr_metrics
@@ -212,7 +213,7 @@ export class DevLakeService {
      * Change Failure Rate
      * -----------------------------
      */
-    const [failureRows] = await db.query(
+    const [failureRows] = await this.db.query(
       `
       SELECT
         ROUND(
@@ -244,7 +245,7 @@ export class DevLakeService {
      * Deployment Frequency
      * -----------------------------
      */
-    const [deploymentRows] = await db.query(
+    const [deploymentRows] = await this.db.query(
       `
       WITH daily_deployments AS (
           SELECT
@@ -272,7 +273,7 @@ export class DevLakeService {
      * -----------------------------
      */
 
-    const [deploymentTrendRows] = await db.query(
+    const [deploymentTrendRows] = await this.db.query(
       `
             SELECT
               DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
@@ -298,7 +299,7 @@ export class DevLakeService {
      * Deployments Today
      * -----------------------------
      */
-    const [todayRows] = await db.query(
+    const [todayRows] = await this.db.query(
       `
       SELECT COUNT(DISTINCT revision) AS deploymentsToday
       FROM _tool_argocd_sync_operations
@@ -316,7 +317,7 @@ export class DevLakeService {
      * Deployments This Week
      * -----------------------------
      */
-    const [weekRows] = await db.query(
+    const [weekRows] = await this.db.query(
       `
       SELECT COUNT(DISTINCT revision) AS deploymentsThisWeek
       FROM _tool_argocd_sync_operations
@@ -336,7 +337,7 @@ export class DevLakeService {
      * Last Deployment
      * -----------------------------
      */
-    const [lastDeploymentRows] = await db.query(
+    const [lastDeploymentRows] = await this.db.query(
       `
       SELECT MAX(finished_at) AS finished_at
       FROM _tool_argocd_sync_operations
@@ -370,7 +371,7 @@ export class DevLakeService {
     const qaApp = `${appBaseName}-qa`;
     const prodApp = `${appBaseName}-prod`;
 
-    const [promotionRows] = await db.query(
+    const [promotionRows] = await this.db.query(
       `
       WITH deployments AS (
           SELECT
@@ -392,7 +393,7 @@ export class DevLakeService {
               image_version,
               MAX(finished_at) AS dev_deployed
           FROM deployments
-          WHERE application_name=${db.escape(devApp)}
+          WHERE application_name=${this.db.escape(devApp)}
           GROUP BY image_version
       ),
 
@@ -401,7 +402,7 @@ export class DevLakeService {
               image_version,
               MAX(finished_at) AS qa_deployed
           FROM deployments
-          WHERE application_name=${db.escape(qaApp)}
+          WHERE application_name=${this.db.escape(qaApp)}
           GROUP BY image_version
       ),
 
@@ -410,7 +411,7 @@ export class DevLakeService {
               image_version,
               MAX(finished_at) AS prod_deployed
           FROM deployments
-          WHERE application_name=${db.escape(prodApp)}
+          WHERE application_name=${this.db.escape(prodApp)}
           GROUP BY image_version
       )
 
