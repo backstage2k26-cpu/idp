@@ -245,21 +245,18 @@ export class DevLakeService {
      * Deployment Frequency
      * -----------------------------
      */
+    // A real deployment is a successful ArgoCD sync operation that actually
+    // deployed a container image. The `gitops-root` meta application and other
+    // bookkeeping operations carry no image and must be excluded.
     const [deploymentRows] = await this.db.query(
       `
-      WITH daily_deployments AS (
-          SELECT
-              DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
-              COUNT(DISTINCT revision) AS deployments
-          FROM _tool_argocd_sync_operations
-          WHERE application_name = ?
-            AND phase = 'Succeeded'
-            AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-                BETWEEN CURDATE() - INTERVAL 6 DAY AND CURDATE()
-          GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-      )
-      SELECT COALESCE(SUM(deployments), 0) AS deploymentFrequency
-      FROM daily_deployments
+      SELECT COUNT(*) AS deploymentFrequency
+      FROM _tool_argocd_sync_operations
+      WHERE application_name = ?
+        AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
+        AND CONVERT_TZ(finished_at, '+00:00', '+05:30') >=
+            CONVERT_TZ(NOW(), '+00:00', '+05:30') - INTERVAL 6 DAY
       `,
       [argoApplication],
     );
@@ -275,16 +272,19 @@ export class DevLakeService {
 
     const [deploymentTrendRows] = await this.db.query(
       `
-            SELECT
-              DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
-              COUNT(DISTINCT revision) AS deployments
-            FROM _tool_argocd_sync_operations
-            WHERE application_name = ?
-              AND phase = 'Succeeded'
-              AND CONVERT_TZ(finished_at, '+00:00', '+05:30') >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
-            GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-            ORDER BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-          `,
+      SELECT
+          DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
+          COUNT(*) AS deployments
+      FROM _tool_argocd_sync_operations
+      WHERE application_name = ?
+        AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
+        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) BETWEEN
+            DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30')) - INTERVAL 6 DAY
+            AND DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+      GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
+      ORDER BY deploymentDate
+      `,
       [argoApplication],
     );
 
@@ -301,11 +301,13 @@ export class DevLakeService {
      */
     const [todayRows] = await this.db.query(
       `
-      SELECT COUNT(DISTINCT revision) AS deploymentsToday
+      SELECT COUNT(*) AS deploymentsToday
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
-        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) = CURDATE()
+        AND container_images IS NOT NULL
+        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) =
+            DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
       `,
       [argoApplication],
     );
@@ -319,12 +321,13 @@ export class DevLakeService {
      */
     const [weekRows] = await this.db.query(
       `
-      SELECT COUNT(DISTINCT revision) AS deploymentsThisWeek
+      SELECT COUNT(*) AS deploymentsThisWeek
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
         AND YEARWEEK(CONVERT_TZ(finished_at, '+00:00', '+05:30'), 1) =
-            YEARWEEK(CURDATE(), 1)
+            YEARWEEK(CONVERT_TZ(NOW(), '+00:00', '+05:30'), 1)
       `,
       [argoApplication],
     );
@@ -343,6 +346,7 @@ export class DevLakeService {
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
       `,
       [argoApplication],
     );
@@ -362,62 +366,61 @@ export class DevLakeService {
      * Release Promotion History
      * -----------------------------
      */
-    const appBaseName =
-      (argoApplication || application || repo).replace(
-        /-(dev|qa|prod)$/i,
-        '',
-      );
+    const appBaseName = (argoApplication || application || repo).replace(
+      /-(dev|qa|prod)$/i,
+      '',
+    );
     const devApp = `${appBaseName}-dev`;
     const qaApp = `${appBaseName}-qa`;
     const prodApp = `${appBaseName}-prod`;
 
     const [promotionRows] = await this.db.query(
       `
+      -- A promotion is tracked by the git revision (commit SHA): the same
+      -- revision is deployed to dev, then promoted to qa, then to prod.
+      -- We anchor on revisions that reached dev (the pipeline entry point) and
+      -- left-join the qa/prod legs. ArgoCD reports the same revision with
+      -- different image tags in different environments, so matching on the
+      -- version string alone produces incorrect (unlinked) rows.
       WITH deployments AS (
-          SELECT
-              application_name,
-              revision,
-              finished_at,
-              SUBSTRING_INDEX(
-                  JSON_UNQUOTE(JSON_EXTRACT(container_images,'$[0]')),
-                  ':',
-                  -1
-              ) AS image_version
+          SELECT application_name, revision, finished_at
           FROM _tool_argocd_sync_operations
           WHERE phase = 'Succeeded'
             AND container_images IS NOT NULL
+            AND application_name IN (?, ?, ?)
       ),
-
-      latest_dev AS (
-          SELECT
-              image_version,
-              MAX(finished_at) AS dev_deployed
+      dev_ops AS (
+          SELECT revision, MIN(finished_at) AS dev_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(devApp)}
-          GROUP BY image_version
+          WHERE application_name = ?
+          GROUP BY revision
       ),
-
-      latest_qa AS (
-          SELECT
-              image_version,
-              MAX(finished_at) AS qa_deployed
+      qa_ops AS (
+          SELECT revision, MIN(finished_at) AS qa_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(qaApp)}
-          GROUP BY image_version
+          WHERE application_name = ?
+          GROUP BY revision
       ),
-
-      latest_prod AS (
-          SELECT
-              image_version,
-              MAX(finished_at) AS prod_deployed
+      prod_ops AS (
+          SELECT revision, MIN(finished_at) AS prod_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(prodApp)}
-          GROUP BY image_version
+          WHERE application_name = ?
+          GROUP BY revision
+      ),
+      version_lookup AS (
+          SELECT revision,
+              SUBSTRING_INDEX(
+                  JSON_UNQUOTE(JSON_EXTRACT(images, '$[0]')),
+                  ':',
+                  -1
+              ) AS image_version
+          FROM _tool_argocd_revision_images
+          WHERE application_name = ?
       )
-
       SELECT
-          d.image_version,
+          d.revision,
           d.dev_deployed,
+          v.image_version,
           q.qa_deployed,
           p.prod_deployed,
           ROUND(
@@ -452,20 +455,23 @@ export class DevLakeService {
               ELSE 'Completed'
           END AS promotion_status
 
-      FROM latest_dev d
-      LEFT JOIN latest_qa q
-          ON d.image_version = q.image_version
-      LEFT JOIN latest_prod p
-          ON d.image_version = p.image_version
+      FROM dev_ops d
+      LEFT JOIN qa_ops q
+          ON d.revision = q.revision
+      LEFT JOIN prod_ops p
+          ON d.revision = p.revision
+      LEFT JOIN version_lookup v
+          ON d.revision = v.revision
 
       ORDER BY d.dev_deployed DESC
       LIMIT 10;
       `,
-      [],
+      [devApp, qaApp, prodApp, devApp, qaApp, prodApp, devApp],
     );
 
     const releasePromotions = (promotionRows as any[]).map(row => ({
       imageVersion: row.image_version,
+      revision: row.revision,
       devDeployed: row.dev_deployed,
       qaDeployed: row.qa_deployed,
       prodDeployed: row.prod_deployed,
