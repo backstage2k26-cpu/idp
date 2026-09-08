@@ -384,9 +384,10 @@ export class DevLakeService {
       -- (_raw_argocd_api_sync_operations) contains the real pod images from the
       -- sync result ($.syncResult.resources[*].images), so prefer that and fall
       -- back to container_images when the raw layer has been pruned. Each
-      -- environment reports the earliest successful deployment of each version
+      -- environment reports the latest successful deployment of each version
       -- and the versions seen in any environment are unioned, collapsing
-      -- repeated deployments of the same tag into a single row.
+      -- repeated deployments of the same tag into a single row showing when
+      -- that version most recently reached each environment.
       WITH raw_img AS (
           SELECT DISTINCT
               JSON_UNQUOTE(JSON_EXTRACT(r.params, '$.Name')) AS application_name,
@@ -429,19 +430,19 @@ export class DevLakeService {
             AND t.application_name IN (?, ?, ?)
       ),
       dev_ops AS (
-          SELECT image_version, MIN(finished_at) AS dev_deployed
+          SELECT image_version, MAX(finished_at) AS dev_deployed
           FROM deployments
           WHERE application_name = ?
           GROUP BY image_version
       ),
       qa_ops AS (
-          SELECT image_version, MIN(finished_at) AS qa_deployed
+          SELECT image_version, MAX(finished_at) AS qa_deployed
           FROM deployments
           WHERE application_name = ?
           GROUP BY image_version
       ),
       prod_ops AS (
-          SELECT image_version, MIN(finished_at) AS prod_deployed
+          SELECT image_version, MAX(finished_at) AS prod_deployed
           FROM deployments
           WHERE application_name = ?
           GROUP BY image_version
