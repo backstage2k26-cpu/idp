@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useApi } from '@backstage/core-plugin-api';
 import { Progress } from '@backstage/core-components';
 import {
   Alert,
@@ -18,7 +19,7 @@ import {
   TableHead,
   TableRow,
 } from '@mui/material';
-import { DoraMetrics, getDoraMetrics } from '../api';
+import { DoraMetrics, devlakeDoraApiRef } from '../api';
 import {
   ResponsiveContainer,
   BarChart,
@@ -343,6 +344,7 @@ const ReleaseStatusChip = ({ status }: { status: string }) => {
 
 export const DoraMetricsCard = ({ project }: Props) => {
   const { entity } = useEntity();
+  const doraApi = useApi(devlakeDoraApiRef);
 
   const environments = React.useMemo(
     () => getDoraEnvironments(entity),
@@ -364,11 +366,12 @@ export const DoraMetricsCard = ({ project }: Props) => {
   useEffect(() => {
     setLoading(true);
 
-    getDoraMetrics(project, selectedEnvironment?.application)
+    doraApi
+      .getDoraMetrics(project, selectedEnvironment?.application)
       .then(setMetrics)
       .catch(err => setError(err.message))
       .finally(() => setLoading(false));
-  }, [project, selectedEnvironment]);
+  }, [doraApi, project, selectedEnvironment]);
 
   if (loading) {
     return <Progress />;

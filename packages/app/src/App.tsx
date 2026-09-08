@@ -50,12 +50,15 @@ import WbSunnyIcon from '@material-ui/icons/WbSunny';
 import { UnifiedThemeProvider } from '@backstage/theme';
 import { platformDarkTheme, platformLightTheme } from './theme/platformTheme';
 import { GspannGlobalStyles } from './theme/GspannGlobalStyles';
-import { DevlakeDoraPage } from '@internal/backstage-plugin-devlake-dora';
+import {
+  DevlakeDoraPage,
+  devlakeDoraPlugin,
+} from '@internal/backstage-plugin-devlake-dora';
 // import { LdapSignInPage } from './components/auth/LdapSignInPage';
 
 const app = createApp({
   apis,
-  plugins: [infrastructureResourcesPlugin],
+  plugins: [infrastructureResourcesPlugin, devlakeDoraPlugin],
   themes: [
     {
       id: 'light',
