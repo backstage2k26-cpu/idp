@@ -376,51 +376,55 @@ export class DevLakeService {
 
     const [promotionRows] = await this.db.query(
       `
-      -- A promotion is tracked by the git revision (commit SHA): the same
-      -- revision is deployed to dev, then promoted to qa, then to prod.
-      -- We anchor on revisions that reached dev (the pipeline entry point) and
-      -- left-join the qa/prod legs. ArgoCD reports the same revision with
-      -- different image tags in different environments, so matching on the
-      -- version string alone produces incorrect (unlinked) rows.
+      -- Release history is listed one row per image version. Each environment
+      -- (dev/qa/prod) reports the image tag actually deployed (from
+      -- container_images), so we take the earliest successful deployment of
+      -- each version in each environment and union the versions seen in any
+      -- environment. This keeps a version that only reached qa (e.g. 0.0.13)
+      -- visible, and collapses repeated deployments of the same tag into a
+      -- single row.
       WITH deployments AS (
-          SELECT application_name, revision, finished_at
+          SELECT
+              application_name,
+              SUBSTRING_INDEX(
+                  JSON_UNQUOTE(JSON_EXTRACT(container_images, '$[0]')),
+                  ':',
+                  -1
+              ) AS image_version,
+              finished_at
           FROM _tool_argocd_sync_operations
           WHERE phase = 'Succeeded'
             AND container_images IS NOT NULL
             AND application_name IN (?, ?, ?)
       ),
       dev_ops AS (
-          SELECT revision, MIN(finished_at) AS dev_deployed
+          SELECT image_version, MIN(finished_at) AS dev_deployed
           FROM deployments
           WHERE application_name = ?
-          GROUP BY revision
+          GROUP BY image_version
       ),
       qa_ops AS (
-          SELECT revision, MIN(finished_at) AS qa_deployed
+          SELECT image_version, MIN(finished_at) AS qa_deployed
           FROM deployments
           WHERE application_name = ?
-          GROUP BY revision
+          GROUP BY image_version
       ),
       prod_ops AS (
-          SELECT revision, MIN(finished_at) AS prod_deployed
+          SELECT image_version, MIN(finished_at) AS prod_deployed
           FROM deployments
           WHERE application_name = ?
-          GROUP BY revision
+          GROUP BY image_version
       ),
-      version_lookup AS (
-          SELECT revision,
-              SUBSTRING_INDEX(
-                  JSON_UNQUOTE(JSON_EXTRACT(images, '$[0]')),
-                  ':',
-                  -1
-              ) AS image_version
-          FROM _tool_argocd_revision_images
-          WHERE application_name = ?
+      all_versions AS (
+          SELECT image_version FROM dev_ops
+          UNION
+          SELECT image_version FROM qa_ops
+          UNION
+          SELECT image_version FROM prod_ops
       )
       SELECT
-          d.revision,
-          d.dev_deployed,
           v.image_version,
+          d.dev_deployed,
           q.qa_deployed,
           p.prod_deployed,
           ROUND(
@@ -455,23 +459,28 @@ export class DevLakeService {
               ELSE 'Completed'
           END AS promotion_status
 
-      FROM dev_ops d
+      FROM all_versions v
+      LEFT JOIN dev_ops d
+          ON v.image_version = d.image_version
       LEFT JOIN qa_ops q
-          ON d.revision = q.revision
+          ON v.image_version = q.image_version
       LEFT JOIN prod_ops p
-          ON d.revision = p.revision
-      LEFT JOIN version_lookup v
-          ON d.revision = v.revision
+          ON v.image_version = p.image_version
 
-      ORDER BY d.dev_deployed DESC
+      ORDER BY
+          COALESCE(
+              d.dev_deployed,
+              q.qa_deployed,
+              p.prod_deployed
+          ) DESC
       LIMIT 10;
       `,
-      [devApp, qaApp, prodApp, devApp, qaApp, prodApp, devApp],
+      [devApp, qaApp, prodApp, devApp, qaApp, prodApp],
     );
 
     const releasePromotions = (promotionRows as any[]).map(row => ({
       imageVersion: row.image_version,
-      revision: row.revision,
+      revision: '',
       devDeployed: row.dev_deployed,
       qaDeployed: row.qa_deployed,
       prodDeployed: row.prod_deployed,
