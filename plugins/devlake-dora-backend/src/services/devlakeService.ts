@@ -376,26 +376,57 @@ export class DevLakeService {
 
     const [promotionRows] = await this.db.query(
       `
-      -- Release history is listed one row per image version. Each environment
-      -- (dev/qa/prod) reports the image tag actually deployed (from
-      -- container_images), so we take the earliest successful deployment of
-      -- each version in each environment and union the versions seen in any
-      -- environment. This keeps a version that only reached qa (e.g. 0.0.13)
-      -- visible, and collapses repeated deployments of the same tag into a
-      -- single row.
-      WITH deployments AS (
-          SELECT
-              application_name,
+      -- Release history is listed one row per image version. The image tag
+      -- recorded in _tool_argocd_sync_operations.container_images reflects the
+      -- Helm chart targetRevision and can disagree with the image that was
+      -- actually deployed (e.g. dev showed 0.0.12 while ArgoCD actually synced
+      -- backstage2026/inventory-batch:0.0.13). The raw layer
+      -- (_raw_argocd_api_sync_operations) contains the real pod images from the
+      -- sync result ($.syncResult.resources[*].images), so prefer that and fall
+      -- back to container_images when the raw layer has been pruned. Each
+      -- environment reports the earliest successful deployment of each version
+      -- and the versions seen in any environment are unioned, collapsing
+      -- repeated deployments of the same tag into a single row.
+      WITH raw_img AS (
+          SELECT DISTINCT
+              JSON_UNQUOTE(JSON_EXTRACT(r.params, '$.Name')) AS application_name,
+              STR_TO_DATE(
+                  JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.startedAt')),
+                  '%Y-%m-%dT%H:%i:%s'
+              ) AS started_at,
               SUBSTRING_INDEX(
-                  JSON_UNQUOTE(JSON_EXTRACT(container_images, '$[0]')),
+                  JSON_UNQUOTE(
+                      JSON_EXTRACT(
+                          JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.syncResult.resources[*].images'),
+                          '$[0][0]'
+                      )
+                  ),
                   ':',
                   -1
-              ) AS image_version,
-              finished_at
-          FROM _tool_argocd_sync_operations
-          WHERE phase = 'Succeeded'
-            AND container_images IS NOT NULL
-            AND application_name IN (?, ?, ?)
+              ) AS image_version
+          FROM _raw_argocd_api_sync_operations r
+          WHERE JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.phase')) = 'Succeeded'
+            AND JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.syncResult.resources[*].images') IS NOT NULL
+      ),
+      deployments AS (
+          SELECT
+              t.application_name,
+              t.finished_at,
+              COALESCE(
+                  ri.image_version,
+                  SUBSTRING_INDEX(
+                      JSON_UNQUOTE(JSON_EXTRACT(t.container_images, '$[0]')),
+                      ':',
+                      -1
+                  )
+              ) AS image_version
+          FROM _tool_argocd_sync_operations t
+          LEFT JOIN raw_img ri
+              ON ri.application_name = t.application_name
+             AND ri.started_at = t.started_at
+          WHERE t.phase = 'Succeeded'
+            AND t.container_images IS NOT NULL
+            AND t.application_name IN (?, ?, ?)
       ),
       dev_ops AS (
           SELECT image_version, MIN(finished_at) AS dev_deployed
