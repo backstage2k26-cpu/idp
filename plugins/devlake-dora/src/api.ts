@@ -1,4 +1,13 @@
+import {
+  createApiRef,
+  DiscoveryApi,
+  FetchApi,
+} from '@backstage/core-plugin-api';
 import { ReleasePromotion } from './types';
+
+export const devlakeDoraApiRef = createApiRef<DevLakeDoraApi>({
+  id: 'plugin.devlake-dora.service',
+});
 
 export interface DoraMetrics {
   repository: {
@@ -29,27 +38,47 @@ export interface DoraMetrics {
   releasePromotions: ReleasePromotion[];
 }
 
-export async function getDoraMetrics(
-  project: string,
-  application?: string,
-): Promise<DoraMetrics> {
-  let url = `http://localhost:7007/api/devlake-dora/dora/${encodeURIComponent(
-    project,
-  )}`;
+export interface DevLakeDoraApi {
+  getDoraMetrics(project: string, application?: string): Promise<DoraMetrics>;
+}
 
-  if (application) {
-    url += `?application=${encodeURIComponent(application)}`;
+export class DevLakeDoraClient implements DevLakeDoraApi {
+  private readonly discoveryApi: DiscoveryApi;
+  private readonly fetchApi: FetchApi;
+
+  constructor(options: { discoveryApi: DiscoveryApi; fetchApi: FetchApi }) {
+    this.discoveryApi = options.discoveryApi;
+    this.fetchApi = options.fetchApi;
   }
 
-  console.log('Calling URL:', url);
+  async getDoraMetrics(
+    project: string,
+    application?: string,
+  ): Promise<DoraMetrics> {
+    // Resolve the backend base URL (e.g. http://localhost:7007/api/devlake-dora)
+    // from the configured backend.baseUrl instead of hardcoding a host/port,
+    // so this keeps working in local and hosted environments.
+    const baseUrl = await this.discoveryApi.getBaseUrl('devlake-dora');
 
-  const response = await fetch(url);
+    let url = `${baseUrl}/dora/${encodeURIComponent(project)}`;
 
-  console.log('Status:', response.status);
+    if (application) {
+      url += `?application=${encodeURIComponent(application)}`;
+    }
 
-  if (!response.ok) {
-    throw new Error(await response.text());
+    console.log('Calling URL:', url);
+
+    const response = await this.fetchApi.fetch(url);
+
+    console.log('Status:', response.status);
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(
+        body || `Failed to fetch DORA metrics (${response.status})`,
+      );
+    }
+
+    return response.json();
   }
-
-  return response.json();
 }

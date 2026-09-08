@@ -245,21 +245,18 @@ export class DevLakeService {
      * Deployment Frequency
      * -----------------------------
      */
+    // A real deployment is a successful ArgoCD sync operation that actually
+    // deployed a container image. The `gitops-root` meta application and other
+    // bookkeeping operations carry no image and must be excluded.
     const [deploymentRows] = await this.db.query(
       `
-      WITH daily_deployments AS (
-          SELECT
-              DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
-              COUNT(DISTINCT revision) AS deployments
-          FROM _tool_argocd_sync_operations
-          WHERE application_name = ?
-            AND phase = 'Succeeded'
-            AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-                BETWEEN CURDATE() - INTERVAL 6 DAY AND CURDATE()
-          GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-      )
-      SELECT COALESCE(SUM(deployments), 0) AS deploymentFrequency
-      FROM daily_deployments
+      SELECT COUNT(*) AS deploymentFrequency
+      FROM _tool_argocd_sync_operations
+      WHERE application_name = ?
+        AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
+        AND CONVERT_TZ(finished_at, '+00:00', '+05:30') >=
+            CONVERT_TZ(NOW(), '+00:00', '+05:30') - INTERVAL 6 DAY
       `,
       [argoApplication],
     );
@@ -275,16 +272,19 @@ export class DevLakeService {
 
     const [deploymentTrendRows] = await this.db.query(
       `
-            SELECT
-              DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
-              COUNT(DISTINCT revision) AS deployments
-            FROM _tool_argocd_sync_operations
-            WHERE application_name = ?
-              AND phase = 'Succeeded'
-              AND CONVERT_TZ(finished_at, '+00:00', '+05:30') >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
-            GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-            ORDER BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
-          `,
+      SELECT
+          DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) AS deploymentDate,
+          COUNT(*) AS deployments
+      FROM _tool_argocd_sync_operations
+      WHERE application_name = ?
+        AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
+        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) BETWEEN
+            DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30')) - INTERVAL 6 DAY
+            AND DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
+      GROUP BY DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30'))
+      ORDER BY deploymentDate
+      `,
       [argoApplication],
     );
 
@@ -301,11 +301,13 @@ export class DevLakeService {
      */
     const [todayRows] = await this.db.query(
       `
-      SELECT COUNT(DISTINCT revision) AS deploymentsToday
+      SELECT COUNT(*) AS deploymentsToday
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
-        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) = CURDATE()
+        AND container_images IS NOT NULL
+        AND DATE(CONVERT_TZ(finished_at, '+00:00', '+05:30')) =
+            DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30'))
       `,
       [argoApplication],
     );
@@ -319,12 +321,13 @@ export class DevLakeService {
      */
     const [weekRows] = await this.db.query(
       `
-      SELECT COUNT(DISTINCT revision) AS deploymentsThisWeek
+      SELECT COUNT(*) AS deploymentsThisWeek
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
         AND YEARWEEK(CONVERT_TZ(finished_at, '+00:00', '+05:30'), 1) =
-            YEARWEEK(CURDATE(), 1)
+            YEARWEEK(CONVERT_TZ(NOW(), '+00:00', '+05:30'), 1)
       `,
       [argoApplication],
     );
@@ -343,6 +346,7 @@ export class DevLakeService {
       FROM _tool_argocd_sync_operations
       WHERE application_name = ?
         AND phase = 'Succeeded'
+        AND container_images IS NOT NULL
       `,
       [argoApplication],
     );
@@ -362,61 +366,96 @@ export class DevLakeService {
      * Release Promotion History
      * -----------------------------
      */
-    const appBaseName =
-      (argoApplication || application || repo).replace(
-        /-(dev|qa|prod)$/i,
-        '',
-      );
+    const appBaseName = (argoApplication || application || repo).replace(
+      /-(dev|qa|prod)$/i,
+      '',
+    );
     const devApp = `${appBaseName}-dev`;
     const qaApp = `${appBaseName}-qa`;
     const prodApp = `${appBaseName}-prod`;
 
     const [promotionRows] = await this.db.query(
       `
-      WITH deployments AS (
-          SELECT
-              application_name,
-              revision,
-              finished_at,
+      -- Release history is listed one row per image version. The image tag
+      -- recorded in _tool_argocd_sync_operations.container_images reflects the
+      -- Helm chart targetRevision and can disagree with the image that was
+      -- actually deployed (e.g. dev showed 0.0.12 while ArgoCD actually synced
+      -- backstage2026/inventory-batch:0.0.13). The raw layer
+      -- (_raw_argocd_api_sync_operations) contains the real pod images from the
+      -- sync result ($.syncResult.resources[*].images), so prefer that and fall
+      -- back to container_images when the raw layer has been pruned. Each
+      -- environment reports the latest successful deployment of each version
+      -- and the versions seen in any environment are unioned, collapsing
+      -- repeated deployments of the same tag into a single row showing when
+      -- that version most recently reached each environment.
+      WITH raw_img AS (
+          SELECT DISTINCT
+              JSON_UNQUOTE(JSON_EXTRACT(r.params, '$.Name')) AS application_name,
+              STR_TO_DATE(
+                  JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.startedAt')),
+                  '%Y-%m-%dT%H:%i:%s'
+              ) AS started_at,
               SUBSTRING_INDEX(
-                  JSON_UNQUOTE(JSON_EXTRACT(container_images,'$[0]')),
+                  JSON_UNQUOTE(
+                      JSON_EXTRACT(
+                          JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.syncResult.resources[*].images'),
+                          '$[0][0]'
+                      )
+                  ),
                   ':',
                   -1
               ) AS image_version
-          FROM _tool_argocd_sync_operations
-          WHERE phase = 'Succeeded'
-            AND container_images IS NOT NULL
+          FROM _raw_argocd_api_sync_operations r
+          WHERE JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.phase')) = 'Succeeded'
+            AND JSON_EXTRACT(CONVERT(r.data USING utf8mb4), '$.syncResult.resources[*].images') IS NOT NULL
       ),
-
-      latest_dev AS (
+      deployments AS (
           SELECT
-              image_version,
-              MAX(finished_at) AS dev_deployed
+              t.application_name,
+              t.finished_at,
+              COALESCE(
+                  ri.image_version,
+                  SUBSTRING_INDEX(
+                      JSON_UNQUOTE(JSON_EXTRACT(t.container_images, '$[0]')),
+                      ':',
+                      -1
+                  )
+              ) AS image_version
+          FROM _tool_argocd_sync_operations t
+          LEFT JOIN raw_img ri
+              ON ri.application_name = t.application_name
+             AND ri.started_at = t.started_at
+          WHERE t.phase = 'Succeeded'
+            AND t.container_images IS NOT NULL
+            AND t.application_name IN (?, ?, ?)
+      ),
+      dev_ops AS (
+          SELECT image_version, MAX(finished_at) AS dev_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(devApp)}
+          WHERE application_name = ?
           GROUP BY image_version
       ),
-
-      latest_qa AS (
-          SELECT
-              image_version,
-              MAX(finished_at) AS qa_deployed
+      qa_ops AS (
+          SELECT image_version, MAX(finished_at) AS qa_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(qaApp)}
+          WHERE application_name = ?
           GROUP BY image_version
       ),
-
-      latest_prod AS (
-          SELECT
-              image_version,
-              MAX(finished_at) AS prod_deployed
+      prod_ops AS (
+          SELECT image_version, MAX(finished_at) AS prod_deployed
           FROM deployments
-          WHERE application_name=${this.db.escape(prodApp)}
+          WHERE application_name = ?
           GROUP BY image_version
+      ),
+      all_versions AS (
+          SELECT image_version FROM dev_ops
+          UNION
+          SELECT image_version FROM qa_ops
+          UNION
+          SELECT image_version FROM prod_ops
       )
-
       SELECT
-          d.image_version,
+          v.image_version,
           d.dev_deployed,
           q.qa_deployed,
           p.prod_deployed,
@@ -452,20 +491,28 @@ export class DevLakeService {
               ELSE 'Completed'
           END AS promotion_status
 
-      FROM latest_dev d
-      LEFT JOIN latest_qa q
-          ON d.image_version = q.image_version
-      LEFT JOIN latest_prod p
-          ON d.image_version = p.image_version
+      FROM all_versions v
+      LEFT JOIN dev_ops d
+          ON v.image_version = d.image_version
+      LEFT JOIN qa_ops q
+          ON v.image_version = q.image_version
+      LEFT JOIN prod_ops p
+          ON v.image_version = p.image_version
 
-      ORDER BY d.dev_deployed DESC
+      ORDER BY
+          COALESCE(
+              d.dev_deployed,
+              q.qa_deployed,
+              p.prod_deployed
+          ) DESC
       LIMIT 10;
       `,
-      [],
+      [devApp, qaApp, prodApp, devApp, qaApp, prodApp],
     );
 
     const releasePromotions = (promotionRows as any[]).map(row => ({
       imageVersion: row.image_version,
+      revision: '',
       devDeployed: row.dev_deployed,
       qaDeployed: row.qa_deployed,
       prodDeployed: row.prod_deployed,
